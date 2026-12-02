@@ -1,0 +1,2072 @@
+# ============================================================
+# FMDV BAYESIAN ANALYSIS
+# Adaptive commensurate model and weighted Normal-Normal model
+# ============================================================
+
+# Select files in this order:
+# 1. Historical pregnant
+# 2. Historical non-pregnant
+# 3. Current pregnant
+# 4. Current non-pregnant
+#
+# DPV0 and DPV28 are repeated measurements.
+
+# ============================================================
+# 1. PACKAGES
+# ============================================================
+
+packages <- c(
+  "readxl", "dplyr", "tidyr", "ggplot2",
+  "cmdstanr", "posterior"
+)
+
+missing <- packages[
+  !vapply(packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing)) {
+  stop("Install first: ", paste(missing, collapse = ", "))
+}
+
+suppressPackageStartupMessages({
+  library(readxl)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(cmdstanr)
+  library(posterior)
+})
+
+# ============================================================
+# 2. CMDSTAN SETUP
+# ============================================================
+
+cmdstan_dir <- "C:/Stan/cmdstan-2.40.0"
+
+if (dir.exists(cmdstan_dir)) {
+  cmdstanr::set_cmdstan_path(cmdstan_dir)
+}
+
+cat("CmdStan:", as.character(cmdstanr::cmdstan_version()), "\n")
+cat("Path:", cmdstanr::cmdstan_path(), "\n")
+
+# ============================================================
+# 3. MCMC SETTINGS
+# ============================================================
+
+chains <- 4
+parallel_chains <- 4
+iter_warmup <- 1500
+iter_sampling <- 2000
+
+adapt_delta <- 0.95
+max_treedepth <- 12
+
+random_seed <- 20261103
+
+# ============================================================
+# 4. PRIOR SETTINGS
+# ============================================================
+
+prior_mu_location <- 1.5
+prior_mu_scale <- 2.0
+
+prior_logtau_scale <- 1.0
+prior_hyper_sd_scale <- 0.7
+
+# Primary and sensitivity settings
+
+main_median_tau <- 0.50
+
+sensitivity_medians <- c(
+  0.25, 0.50, 1.00
+)
+
+# ============================================================
+# 5. SELECT EXCEL FILES
+# ============================================================
+
+cat("\nSelect HISTORICAL PREGNANT file\n")
+f_hp <- file.choose()
+
+cat("\nSelect HISTORICAL NON-PREGNANT file\n")
+f_hn <- file.choose()
+
+cat("\nSelect CURRENT PREGNANT file\n")
+f_cp <- file.choose()
+
+cat("\nSelect CURRENT NON-PREGNANT file\n")
+f_cn <- file.choose()
+
+# Output folder
+
+out <- file.path(
+  dirname(f_cp),
+  "FMDV_Bayesian_Results"
+)
+
+dir.create(
+  out,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+if (!dir.exists(out)) {
+  stop("Cannot create output folder: ", out)
+}
+
+# ============================================================
+# 6. READ EXCEL DATA
+# ============================================================
+
+# Original Excel structure:
+# Skip two metadata rows.
+# The next row contains column headings.
+# Numeric conversion removes the heading row as NA.
+
+read_pair <- function(path, label) {
+
+  z <- readxl::read_excel(
+    path,
+    skip = 2,
+    col_names = FALSE
+  )
+
+  if (ncol(z) < 2) {
+    stop(label, " must have at least two columns.")
+  }
+
+  z <- as.data.frame(z[, 1:2])
+
+  names(z) <- c("D0", "D28")
+
+  z$D0 <- suppressWarnings(
+    as.numeric(as.character(z$D0))
+  )
+
+  z$D28 <- suppressWarnings(
+    as.numeric(as.character(z$D28))
+  )
+
+  z$Animal_row <- seq_len(nrow(z))
+
+  z <- z[
+    rowSums(!is.na(z[, c("D0", "D28")])) > 0,
+    ,
+    drop = FALSE
+  ]
+
+  if (
+    any(!is.finite(z$D0[!is.na(z$D0)])) ||
+    any(!is.finite(z$D28[!is.na(z$D28)]))
+  ) {
+    stop("Non-finite values: ", label)
+  }
+
+  if (
+    sum(!is.na(z$D0)) < 2 ||
+    sum(!is.na(z$D28)) < 2
+  ) {
+    stop(
+      label,
+      " needs at least two values at each timepoint."
+    )
+  }
+
+  rownames(z) <- NULL
+
+  z
+}
+
+# Read all four datasets
+
+hist_preg <- read_pair(
+  f_hp,
+  "Historical pregnant"
+)
+
+hist_nonpreg <- read_pair(
+  f_hn,
+  "Historical non-pregnant"
+)
+
+current_preg <- read_pair(
+  f_cp,
+  "Current pregnant"
+)
+
+current_nonpreg <- read_pair(
+  f_cn,
+  "Current non-pregnant"
+)
+
+# ============================================================
+# 7. PREPARE FOUR STRATA
+# ============================================================
+
+group_names <- c(
+  "Pregnant_DPV0",
+  "Pregnant_DPV28",
+  "Nonpregnant_DPV0",
+  "Nonpregnant_DPV28"
+)
+
+extract_group <- function(d, col) {
+
+  x <- d[[col]]
+
+  x[!is.na(x) & is.finite(x)]
+}
+
+# Historical observations
+
+yH <- c(
+  extract_group(hist_preg, "D0"),
+  extract_group(hist_preg, "D28"),
+  extract_group(hist_nonpreg, "D0"),
+  extract_group(hist_nonpreg, "D28")
+)
+
+gH <- c(
+  rep(1L, length(extract_group(hist_preg, "D0"))),
+  rep(2L, length(extract_group(hist_preg, "D28"))),
+  rep(3L, length(extract_group(hist_nonpreg, "D0"))),
+  rep(4L, length(extract_group(hist_nonpreg, "D28")))
+)
+
+# Current observations
+
+yC <- c(
+  extract_group(current_preg, "D0"),
+  extract_group(current_preg, "D28"),
+  extract_group(current_nonpreg, "D0"),
+  extract_group(current_nonpreg, "D28")
+)
+
+gC <- c(
+  rep(1L, length(extract_group(current_preg, "D0"))),
+  rep(2L, length(extract_group(current_preg, "D28"))),
+  rep(3L, length(extract_group(current_nonpreg, "D0"))),
+  rep(4L, length(extract_group(current_nonpreg, "D28")))
+)
+
+K <- 4L
+
+nH_group <- as.integer(
+  table(factor(gH, levels = 1:K))
+)
+
+nC_group <- as.integer(
+  table(factor(gC, levels = 1:K))
+)
+
+if (any(nH_group < 2) || any(nC_group < 2)) {
+  stop("Each stratum needs >=2 observations.")
+}
+
+if (
+  length(yH) != length(gH) ||
+  length(yC) != length(gC)
+) {
+  stop("Data/group vector mismatch.")
+}
+
+# Group counts
+
+counts <- data.frame(
+  Group = group_names,
+  Historical_n = nH_group,
+  Current_n = nC_group
+)
+
+print(counts)
+
+write.csv(
+  counts,
+  file.path(out, "Group_counts.csv"),
+  row.names = FALSE
+)
+
+# ============================================================
+# 8. AUDIT DATA
+# ============================================================
+
+audit <- data.frame(
+  Dataset = c(
+    rep("Historical", length(yH)),
+    rep("Current", length(yC))
+  ),
+  Observation = c(
+    seq_along(yH),
+    seq_along(yC)
+  ),
+  Group_index = c(gH, gC),
+  Group = c(
+    group_names[gH],
+    group_names[gC]
+  ),
+  Log10VN50 = c(yH, yC)
+)
+
+write.csv(
+  audit,
+  file.path(out, "Stan_input_audit.csv"),
+  row.names = FALSE
+)
+
+# ============================================================
+# 9. STAN DATA
+# ============================================================
+
+make_data <- function(median_tau) {
+
+  list(
+    K = K,
+
+    NH = length(yH),
+    NC = length(yC),
+
+    yH = as.vector(yH),
+    yC = as.vector(yC),
+
+    gH = as.integer(gH),
+    gC = as.integer(gC),
+
+    nC_group = as.integer(nC_group),
+
+    mu_prior_location = prior_mu_location,
+    mu_prior_scale = prior_mu_scale,
+
+    logtau_prior_location = log(median_tau),
+    logtau_prior_scale = prior_logtau_scale,
+
+    hyper_sd_scale = prior_hyper_sd_scale
+  )
+}
+
+# ============================================================
+# 10. ADAPTIVE COMMENSURATE STAN MODEL
+# ============================================================
+
+stan_code <- '
+
+data {
+
+  int<lower=1> K;
+
+  int<lower=1> NH;
+  int<lower=1> NC;
+
+  vector[NH] yH;
+  vector[NC] yC;
+
+  array[NH] int<lower=1,upper=K> gH;
+  array[NC] int<lower=1,upper=K> gC;
+
+  array[K] int<lower=1> nC_group;
+
+  real mu_prior_location;
+  real<lower=0> mu_prior_scale;
+
+  real logtau_prior_location;
+  real<lower=0> logtau_prior_scale;
+
+  real<lower=0> hyper_sd_scale;
+}
+
+parameters {
+
+  vector[K] muH;
+  vector[K] muC;
+
+  vector<lower=1e-6>[K] sigmaH;
+  vector<lower=1e-6>[K] sigmaC;
+
+  vector[K] z_tau;
+
+  real mu_log_tau;
+
+  real<lower=1e-6> sigma_log_tau;
+}
+
+transformed parameters {
+
+  vector[K] log_tau;
+  vector<lower=0>[K] tau;
+
+  log_tau = mu_log_tau + sigma_log_tau * z_tau;
+
+  tau = exp(log_tau);
+}
+
+model {
+
+  muH ~ normal(
+    mu_prior_location,
+    mu_prior_scale
+  );
+
+  sigmaH ~ student_t(3, 0, 1);
+
+  sigmaC ~ student_t(3, 0, 1);
+
+  mu_log_tau ~ normal(
+    logtau_prior_location,
+    logtau_prior_scale
+  );
+
+  sigma_log_tau ~ normal(
+    0,
+    hyper_sd_scale
+  );
+
+  z_tau ~ std_normal();
+
+  muC ~ normal(muH, tau);
+
+  for (n in 1:NH) {
+    yH[n] ~ normal(
+      muH[gH[n]],
+      sigmaH[gH[n]]
+    );
+  }
+
+  for (n in 1:NC) {
+    yC[n] ~ normal(
+      muC[gC[n]],
+      sigmaC[gC[n]]
+    );
+  }
+}
+
+generated quantities {
+
+  vector[K] effective_borrowing_weight;
+
+  for (k in 1:K) {
+
+    real current_mean_variance;
+
+    current_mean_variance =
+      square(sigmaC[k]) / nC_group[k];
+
+    effective_borrowing_weight[k] =
+      current_mean_variance /
+      (
+        current_mean_variance +
+        square(tau[k])
+      );
+  }
+}
+
+'
+
+stan_file <- file.path(
+  out,
+  "FMDV_commensurate_model_noncentred.stan"
+)
+
+writeLines(stan_code, stan_file)
+
+cat("\nCompiling Stan model...\n")
+
+mod <- cmdstanr::cmdstan_model(
+  stan_file,
+  force_recompile = TRUE
+)
+
+# ============================================================
+# 11. FIT ADAPTIVE COMMENSURATE MODEL
+# ============================================================
+
+fits <- list()
+
+for (i in seq_along(sensitivity_medians)) {
+
+  m <- sensitivity_medians[i]
+
+  key <- as.character(m)
+
+  model_output_dir <- file.path(
+    out,
+    paste0("cmdstan_tau_", key)
+  )
+
+  dir.create(
+    model_output_dir,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+
+  if (!dir.exists(model_output_dir)) {
+    stop(
+      "Could not create CmdStan output directory: ",
+      model_output_dir
+    )
+  }
+
+  cat(
+    "\nFitting prior median tau =",
+    m,
+    "\n"
+  )
+
+  fits[[key]] <- mod$sample(
+    data = make_data(m),
+
+    seed = random_seed + i * 1000,
+
+    chains = chains,
+    parallel_chains = parallel_chains,
+
+    iter_warmup = iter_warmup,
+    iter_sampling = iter_sampling,
+
+    adapt_delta = adapt_delta,
+    max_treedepth = max_treedepth,
+
+    refresh = 200,
+
+    output_dir = model_output_dir
+  )
+
+  saveRDS(
+    fits[[key]],
+    file.path(
+      out,
+      paste0("fit_tau_", key, ".rds")
+    )
+  )
+
+  csvdir <- file.path(
+    out,
+    paste0("chain_csv_tau_", key)
+  )
+
+  dir.create(
+    csvdir,
+    showWarnings = FALSE
+  )
+
+  csvs <- fits[[key]]$output_files()
+
+  csvs <- csvs[file.exists(csvs)]
+
+  if (length(csvs)) {
+    file.copy(
+      csvs,
+      csvdir,
+      overwrite = TRUE
+    )
+  }
+}
+
+fit_main <- fits[[as.character(main_median_tau)]]
+
+saveRDS(
+  fit_main,
+  file.path(out, "fit_main_primary_tau_0.50.rds")
+)
+
+# ============================================================
+# 12. POSTERIOR SUMMARY FUNCTIONS
+# ============================================================
+
+summ_vec <- function(x) {
+
+  q <- quantile(
+    x,
+    c(0.025, 0.05, 0.50, 0.95, 0.975),
+    names = FALSE
+  )
+
+  data.frame(
+    Mean = mean(x),
+    SD = sd(x),
+
+    Q2.5 = q[1],
+    Q5 = q[2],
+
+    Median = q[3],
+
+    Q95 = q[4],
+    Q97.5 = q[5]
+  )
+}
+
+get_mat <- function(d, prefix) {
+
+  m <- sapply(
+    1:K,
+    function(k) {
+      d[[paste0(prefix, "[", k, "]")]]
+    }
+  )
+
+  colnames(m) <- group_names
+
+  m
+}
+
+# ============================================================
+# 13. EXTRACT POSTERIOR DRAWS
+# ============================================================
+
+results <- list()
+
+for (key in names(fits)) {
+
+  d <- posterior::as_draws_df(
+    fits[[key]]$draws()
+  )
+
+  mh <- get_mat(d, "muH")
+  mc <- get_mat(d, "muC")
+
+  tau <- get_mat(d, "tau")
+
+  wt <- get_mat(
+    d,
+    "effective_borrowing_weight"
+  )
+
+  dif <- mc - mh
+
+  make_table <- function(mat, param) {
+
+    bind_rows(
+      lapply(1:K, function(k) {
+
+        cbind(
+          data.frame(
+            Prior_median_tau = as.numeric(key),
+
+            Parameter = param,
+
+            Group = group_names[k]
+          ),
+
+          summ_vec(mat[, k])
+        )
+      })
+    )
+  }
+
+  results[[key]] <- list(
+    draws = d,
+
+    muH = mh,
+    muC = mc,
+
+    tau = tau,
+    weights = wt,
+
+    differences = dif
+  )
+
+  results[[key]]$summary <- bind_rows(
+
+    make_table(
+      mh,
+      "Historical_mean_muH"
+    ),
+
+    make_table(
+      mc,
+      "Current_mean_muC"
+    ),
+
+    make_table(
+      dif,
+      "Current_minus_historical"
+    ),
+
+    make_table(
+      tau,
+      "Commensurability_tau"
+    ),
+
+    make_table(
+      wt,
+      "Effective_borrowing_weight"
+    )
+  )
+}
+
+# ============================================================
+# 14. POSTERIOR SUMMARY TABLES
+# ============================================================
+
+posterior_summary <- bind_rows(
+  lapply(
+    results,
+    `[[`,
+    "summary"
+  )
+)
+
+write.csv(
+  posterior_summary,
+  file.path(
+    out,
+    "Posterior_summaries_all_models.csv"
+  ),
+  row.names = FALSE
+)
+
+write.csv(
+  results[["0.5"]]$summary,
+  file.path(
+    out,
+    "PRIMARY_tau_0.50_posterior_summary.csv"
+  ),
+  row.names = FALSE
+)
+
+# ============================================================
+# 15. CURRENT-HISTORICAL CONTRAST PROBABILITIES
+# ============================================================
+
+contrast_prob <- bind_rows(
+  lapply(names(results), function(key) {
+
+    x <- results[[key]]$differences
+
+    bind_rows(
+      lapply(1:K, function(k) {
+
+        data.frame(
+          Prior_median_tau = as.numeric(key),
+
+          Group = group_names[k],
+
+          Probability_current_lower =
+            mean(x[, k] < 0),
+
+          Probability_current_higher =
+            mean(x[, k] > 0),
+
+          Probability_abs_difference_below_0.1 =
+            mean(abs(x[, k]) < 0.1)
+        )
+      })
+    )
+  })
+)
+
+write.csv(
+  contrast_prob,
+  file.path(
+    out,
+    "Posterior_contrast_probabilities.csv"
+  ),
+  row.names = FALSE
+)
+
+# ============================================================
+# 16. CONVERGENCE AND SAMPLER DIAGNOSTICS
+# ============================================================
+
+conv <- bind_rows(
+  lapply(names(fits), function(key) {
+
+    x <- fits[[key]]$summary()
+
+    x$Prior_median_tau <- as.numeric(key)
+
+    x
+  })
+)
+
+sampler <- bind_rows(
+  lapply(names(fits), function(key) {
+
+    x <- fits[[key]]$diagnostic_summary()
+
+    x$Prior_median_tau <- as.numeric(key)
+
+    x
+  })
+)
+
+write.csv(
+  conv,
+  file.path(out, "Convergence_Rhat_ESS.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  sampler,
+  file.path(out, "Sampler_diagnostics.csv"),
+  row.names = FALSE
+)
+
+# ============================================================
+# 17. PRIMARY MODEL POSTERIOR CONTRAST PLOT
+# ============================================================
+
+dif_df <- as.data.frame(
+  results[["0.5"]]$differences
+)
+
+names(dif_df) <- group_names
+
+dif_long <- pivot_longer(
+  dif_df,
+  everything(),
+  names_to = "Group",
+  values_to = "Current_minus_historical"
+)
+
+p1 <- ggplot(
+  dif_long,
+  aes(Current_minus_historical)
+) +
+
+  geom_density(
+    fill = "grey80",
+    alpha = 0.7
+  ) +
+
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed"
+  ) +
+
+  facet_wrap(
+    ~Group,
+    scales = "free",
+    ncol = 2
+  ) +
+
+  theme_bw() +
+
+  labs(
+    title = paste(
+      "Primary model:",
+      "current minus historical posterior contrasts"
+    ),
+
+    subtitle = "Prior median tau = 0.50",
+
+    x = "Current minus historical mean (log10VN50)",
+
+    y = "Posterior density"
+  )
+
+ggsave(
+  file.path(
+    out,
+    "PRIMARY_posterior_contrasts.png"
+  ),
+  p1,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+# ============================================================
+# 18. EFFECTIVE BORROWING WEIGHT PLOT
+# ============================================================
+
+w_df <- as.data.frame(
+  results[["0.5"]]$weights
+)
+
+names(w_df) <- group_names
+
+w_long <- pivot_longer(
+  w_df,
+  everything(),
+  names_to = "Group",
+  values_to = "Effective_borrowing_weight"
+)
+
+p2 <- ggplot(
+  w_long,
+  aes(Effective_borrowing_weight)
+) +
+
+  geom_density(
+    fill = "grey80",
+    alpha = 0.7
+  ) +
+
+  facet_wrap(
+    ~Group,
+    ncol = 2
+  ) +
+
+  coord_cartesian(
+    xlim = c(0, 1)
+  ) +
+
+  theme_bw() +
+
+  labs(
+    title = "Primary model: effective borrowing weights",
+
+    x = "Effective borrowing weight",
+
+    y = "Posterior density"
+  )
+
+ggsave(
+  file.path(
+    out,
+    "PRIMARY_effective_borrowing_weights.png"
+  ),
+  p2,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+# ============================================================
+# 19. WEIGHTED NORMAL-NORMAL PLUG-IN MODEL
+# ============================================================
+
+# Historical estimate as prior:
+#
+# mu | historical ~ Normal(mean_H, SE_H^2 / delta)
+#
+# Current data likelihood:
+#
+# mean_C | mu ~ Normal(mu, SE_C^2)
+#
+# Posterior:
+#
+# V_post = 1 / (delta / SE_H^2 + 1 / SE_C^2)
+#
+# mean_post = V_post *
+#   (delta * mean_H / SE_H^2 + mean_C / SE_C^2)
+#
+# delta = 0 means no historical borrowing.
+#
+# delta = 0.25 is the primary discount factor.
+#
+# Sample means and SEs are treated as fixed plug-in quantities.
+# Uncertainty in variance estimates is not modelled.
+
+normal_normal_deltas <- c(
+  0, 0.25, 0.50, 0.75, 1.00
+)
+
+primary_delta <- 0.25
+
+fit_normal_normal_plugin <- function(
+  historical,
+  current,
+  delta,
+  group_label
+) {
+
+  historical <- historical[
+    is.finite(historical)
+  ]
+
+  current <- current[
+    is.finite(current)
+  ]
+
+  nH <- length(historical)
+  nC <- length(current)
+
+  if (nH < 2 || nC < 2) {
+
+    stop(
+      "Normal-Normal model requires at least ",
+      "two observations per cohort: ",
+      group_label
+    )
+  }
+
+  meanH <- mean(historical)
+  meanC <- mean(current)
+
+  sdH <- sd(historical)
+  sdC <- sd(current)
+
+  seH <- sdH / sqrt(nH)
+  seC <- sdC / sqrt(nC)
+
+  if (
+    !is.finite(seH) ||
+    !is.finite(seC) ||
+    seH <= 0 ||
+    seC <= 0
+  ) {
+
+    stop(
+      "A standard error is zero or non-finite in group: ",
+      group_label
+    )
+  }
+
+  if (delta == 0) {
+
+    post_mean <- meanC
+
+    post_var <- seC^2
+
+    prior_var <- Inf
+
+  } else {
+
+    prior_var <- seH^2 / delta
+
+    post_var <- 1 / (
+      1 / prior_var +
+      1 / seC^2
+    )
+
+    post_mean <- post_var * (
+      meanH / prior_var +
+      meanC / seC^2
+    )
+  }
+
+  post_sd <- sqrt(post_var)
+
+  data.frame(
+
+    Model = "Weighted Normal-Normal plug-in",
+
+    Delta = delta,
+
+    Group = group_label,
+
+    nH = nH,
+    nC = nC,
+
+    Historical_mean = meanH,
+    Historical_SD = sdH,
+    Historical_SE = seH,
+
+    Current_mean = meanC,
+    Current_SD = sdC,
+    Current_SE = seC,
+
+    Historical_prior_variance = prior_var,
+
+    Current_likelihood_variance = seC^2,
+
+    Posterior_mean = post_mean,
+
+    Posterior_variance = post_var,
+
+    Posterior_SD = post_sd,
+
+    CI_2.5 = post_mean - qnorm(0.975) * post_sd,
+
+    CI_97.5 = post_mean + qnorm(0.975) * post_sd
+  )
+}
+
+# ============================================================
+# 20. FIT NORMAL-NORMAL MODEL FOR ALL STRATA
+# ============================================================
+
+normal_normal_summary <- bind_rows(
+  lapply(normal_normal_deltas, function(delta) {
+
+    bind_rows(
+      lapply(seq_len(K), function(k) {
+
+        fit_normal_normal_plugin(
+
+          historical = yH[gH == k],
+
+          current = yC[gC == k],
+
+          delta = delta,
+
+          group_label = group_names[k]
+        )
+      })
+    )
+  })
+)
+
+write.csv(
+  normal_normal_summary,
+  file.path(
+    out,
+    "Normal_Normal_plugin_variance_sensitivity.csv"
+  ),
+  row.names = FALSE
+)
+
+# ============================================================
+# 21. PRIMARY NORMAL-NORMAL MODEL
+# ============================================================
+
+normal_normal_primary <- normal_normal_summary %>%
+  filter(Delta == primary_delta)
+
+write.csv(
+  normal_normal_primary,
+  file.path(
+    out,
+    paste0(
+      "PRIMARY_Normal_Normal_delta_",
+      primary_delta,
+      ".csv"
+    )
+  ),
+  row.names = FALSE
+)
+
+# ============================================================
+# 22. ADAPTIVE VS NORMAL-NORMAL MODEL COMPARISON
+# ============================================================
+
+adaptive_primary <- results[["0.5"]]$muC
+
+adaptive_current_summary <- bind_rows(
+  lapply(seq_len(K), function(k) {
+
+    x <- adaptive_primary[, k]
+
+    q <- quantile(
+      x,
+      c(0.025, 0.975),
+      names = FALSE
+    )
+
+    data.frame(
+
+      Group = group_names[k],
+
+      Model = "Adaptive commensurate (median tau = 0.50)",
+
+      Posterior_mean = mean(x),
+
+      Posterior_SD = sd(x),
+
+      CI_2.5 = q[1],
+
+      CI_97.5 = q[2]
+    )
+  })
+)
+
+normal_normal_compare <- normal_normal_primary %>%
+  transmute(
+
+    Group,
+
+    Model = paste0(
+      "Normal-Normal plug-in (delta = ",
+      primary_delta,
+      ")"
+    ),
+
+    Posterior_mean,
+
+    Posterior_SD,
+
+    CI_2.5,
+
+    CI_97.5
+  )
+
+model_comparison <- bind_rows(
+  adaptive_current_summary,
+  normal_normal_compare
+) %>%
+  mutate(
+    CI_width = CI_97.5 - CI_2.5
+  )
+
+write.csv(
+  model_comparison,
+  file.path(
+    out,
+    "PRIMARY_model_comparison_adaptive_vs_Normal_Normal.csv"
+  ),
+  row.names = FALSE
+)
+
+# ============================================================
+# 23. MODEL COMPARISON PLOT
+# ============================================================
+
+p_model_comparison <- ggplot(
+  model_comparison,
+  aes(
+    x = Posterior_mean,
+    y = Model
+  )
+) +
+
+  geom_errorbar(
+    aes(
+      xmin = CI_2.5,
+      xmax = CI_97.5
+    ),
+    width = 0.18,
+    orientation = "y"
+  ) +
+
+  geom_point(size = 2.5) +
+
+  facet_wrap(
+    ~Group,
+    ncol = 2
+  ) +
+
+  labs(
+    title = "Comparison of Bayesian estimates for current cohort means",
+
+    subtitle = paste(
+      "Adaptive commensurate model versus",
+      "weighted Normal-Normal plug-in model"
+    ),
+
+    x = "Posterior mean log10VN50 (95% credible interval)",
+
+    y = NULL
+  ) +
+
+  theme_bw()
+
+ggsave(
+  file.path(
+    out,
+    "PRIMARY_adaptive_vs_Normal_Normal_comparison.png"
+  ),
+  p_model_comparison,
+  width = 11,
+  height = 7,
+  dpi = 300
+)
+
+# ============================================================
+# 24. NORMAL-NORMAL DISCOUNT SENSITIVITY PLOT
+# ============================================================
+
+p_nn_sensitivity <- ggplot(
+  normal_normal_summary,
+  aes(
+    x = factor(Delta),
+    y = Posterior_mean,
+    group = Group
+  )
+) +
+
+  geom_point() +
+
+  geom_line(
+    aes(group = Group)
+  ) +
+
+  geom_errorbar(
+    aes(
+      ymin = CI_2.5,
+      ymax = CI_97.5
+    ),
+    width = 0.12
+  ) +
+
+  facet_wrap(
+    ~Group,
+    ncol = 2
+  ) +
+
+  labs(
+    title = "Weighted Normal-Normal sensitivity to historical discount",
+
+    x = "Historical discount factor (delta)",
+
+    y = "Posterior mean log10VN50 (95% interval)"
+  ) +
+
+  theme_bw()
+
+ggsave(
+  file.path(
+    out,
+    "Normal_Normal_discount_sensitivity.png"
+  ),
+  p_nn_sensitivity,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+cat("\nNormal-Normal plug-in comparator completed.\n")
+
+cat("Primary comparator: delta = 0.25.\n")
+
+cat(
+  "Sensitivity values: 0, 0.25, 0.50, 0.75, 1.00.\n"
+)
+
+# ============================================================
+# 25. PREGNANCY CONTRASTS: ADAPTIVE COMMENSURATE MODEL
+# ============================================================
+
+# Contrast definition:
+#
+# Delta = mean(Pregnant) - mean(Non-pregnant)
+#
+# Positive Delta:
+# Higher titre in pregnant animals.
+#
+# Negative Delta:
+# Higher titre in non-pregnant animals.
+#
+# DPV0:
+# Pregnant_DPV0 - Nonpregnant_DPV0
+# Groups 1 - 3
+#
+# DPV28:
+# Pregnant_DPV28 - Nonpregnant_DPV28
+# Groups 2 - 4
+#
+# Contrasts are calculated separately for historical
+# and current cohorts.
+
+pregnancy_contrast_indices <- list(
+
+  DPV0 = c(
+    pregnant = 1L,
+    nonpregnant = 3L
+  ),
+
+  DPV28 = c(
+    pregnant = 2L,
+    nonpregnant = 4L
+  )
+)
+
+# The 0.1 log10VN50 margin is illustrative.
+# Justify and prespecify it scientifically before
+# interpreting P(|Delta| < 0.1).
+
+similarity_margin <- 0.1
+
+summarise_contrast <- function(
+  x,
+  margin = similarity_margin
+) {
+
+  q <- quantile(
+    x,
+    probs = c(0.025, 0.50, 0.975),
+    names = FALSE
+  )
+
+  data.frame(
+
+    Posterior_mean = mean(x),
+
+    Posterior_SD = sd(x),
+
+    CrI_2.5 = q[1],
+
+    Posterior_median = q[2],
+
+    CrI_97.5 = q[3],
+
+    P_Delta_greater_than_0 = mean(x > 0),
+
+    P_Delta_less_than_0 = mean(x < 0),
+
+    P_abs_Delta_below_margin =
+      mean(abs(x) < margin),
+
+    Similarity_margin = margin
+  )
+}
+
+adaptive_pregnancy_contrasts <- bind_rows(
+
+  lapply(names(results), function(key) {
+
+    res <- results[[key]]
+
+    bind_rows(
+
+      lapply(
+        names(pregnancy_contrast_indices),
+        function(tp) {
+
+          idx <- pregnancy_contrast_indices[[tp]]
+
+          delta_historical <-
+            res$muH[, idx["pregnant"]] -
+            res$muH[, idx["nonpregnant"]]
+
+          delta_current <-
+            res$muC[, idx["pregnant"]] -
+            res$muC[, idx["nonpregnant"]]
+
+          bind_rows(
+
+            cbind(
+
+              data.frame(
+
+                Model = "Adaptive commensurate",
+
+                Tau_prior_median = as.numeric(key),
+
+                Cohort = "Historical",
+
+                Timepoint = tp
+              ),
+
+              summarise_contrast(delta_historical)
+            ),
+
+            cbind(
+
+              data.frame(
+
+                Model = "Adaptive commensurate",
+
+                Tau_prior_median = as.numeric(key),
+
+                Cohort = "Current",
+
+                Timepoint = tp
+              ),
+
+              summarise_contrast(delta_current)
+            )
+          )
+        }
+      )
+    )
+  })
+)
+
+write.csv(
+  adaptive_pregnancy_contrasts,
+  file.path(
+    out,
+    "Adaptive_Pregnancy_Contrasts_all_tau.csv"
+  ),
+  row.names = FALSE
+)
+
+# ============================================================
+# 26. PRIMARY ADAPTIVE PREGNANCY CONTRASTS
+# ============================================================
+
+adaptive_pregnancy_primary <-
+  adaptive_pregnancy_contrasts %>%
+  filter(
+    Tau_prior_median == main_median_tau
+  )
+
+write.csv(
+  adaptive_pregnancy_primary,
+  file.path(
+    out,
+    "PRIMARY_Adaptive_Pregnancy_Contrasts.csv"
+  ),
+  row.names = FALSE
+)
+
+# ============================================================
+# 27. ADAPTIVE PREGNANCY CONTRAST POSTERIOR DRAWS
+# ============================================================
+
+primary_adaptive_draws <-
+  results[[as.character(main_median_tau)]]
+
+adaptive_pregnancy_draws <- bind_rows(
+
+  lapply(
+    names(pregnancy_contrast_indices),
+    function(tp) {
+
+      idx <- pregnancy_contrast_indices[[tp]]
+
+      data.frame(
+
+        Timepoint = tp,
+
+        Historical =
+          primary_adaptive_draws$muH[, idx["pregnant"]] -
+          primary_adaptive_draws$muH[, idx["nonpregnant"]],
+
+        Current =
+          primary_adaptive_draws$muC[, idx["pregnant"]] -
+          primary_adaptive_draws$muC[, idx["nonpregnant"]]
+      )
+    }
+  )
+)
+
+adaptive_pregnancy_draws_long <-
+  adaptive_pregnancy_draws %>%
+
+  pivot_longer(
+
+    cols = c(Historical, Current),
+
+    names_to = "Cohort",
+
+    values_to = "Pregnancy_contrast"
+  )
+
+p_adaptive_pregnancy <- ggplot(
+  adaptive_pregnancy_draws_long,
+  aes(x = Pregnancy_contrast)
+) +
+
+  geom_density(
+    fill = "grey80",
+    alpha = 0.7
+  ) +
+
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed"
+  ) +
+
+  facet_grid(
+    Cohort ~ Timepoint,
+    scales = "free"
+  ) +
+
+  theme_bw() +
+
+  labs(
+
+    title = "Pregnancy contrasts: adaptive commensurate model",
+
+    subtitle = paste0(
+      "Primary model: median tau = ",
+      main_median_tau
+    ),
+
+    x = "Pregnant minus non-pregnant (log10VN50)",
+
+    y = "Posterior density"
+  )
+
+ggsave(
+  file.path(
+    out,
+    "PRIMARY_Adaptive_Pregnancy_Contrasts.png"
+  ),
+  p_adaptive_pregnancy,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+# ============================================================
+# 28. PREGNANCY CONTRASTS: NORMAL-NORMAL MODEL
+# ============================================================
+
+# The Normal-Normal model fits each stratum independently.
+#
+# The pregnancy contrast is calculated from independent
+# posterior Normal draws for pregnant and non-pregnant
+# group means at the same timepoint.
+#
+# Variance estimates remain fixed plug-in quantities.
+
+set.seed(random_seed + 90000)
+
+n_posterior_sim <- 100000L
+
+normal_normal_pregnancy_contrasts <- bind_rows(
+
+  lapply(
+    normal_normal_deltas,
+    function(discount) {
+
+      bind_rows(
+
+        lapply(
+          names(pregnancy_contrast_indices),
+          function(tp) {
+
+            idx <- pregnancy_contrast_indices[[tp]]
+
+            pregnant_row <- normal_normal_summary %>%
+
+              filter(
+
+                Delta == discount,
+
+                Group == group_names[idx["pregnant"]]
+              )
+
+            nonpregnant_row <- normal_normal_summary %>%
+
+              filter(
+
+                Delta == discount,
+
+                Group == group_names[idx["nonpregnant"]]
+              )
+
+            if (
+              nrow(pregnant_row) != 1L ||
+              nrow(nonpregnant_row) != 1L
+            ) {
+
+              stop(
+                "Could not uniquely identify Normal-Normal ",
+                "posterior rows for ",
+                tp
+              )
+            }
+
+            pregnant_draws <- rnorm(
+
+              n_posterior_sim,
+
+              mean = pregnant_row$Posterior_mean,
+
+              sd = pregnant_row$Posterior_SD
+            )
+
+            nonpregnant_draws <- rnorm(
+
+              n_posterior_sim,
+
+              mean = nonpregnant_row$Posterior_mean,
+
+              sd = nonpregnant_row$Posterior_SD
+            )
+
+            delta_draws <-
+              pregnant_draws - nonpregnant_draws
+
+            cbind(
+
+              data.frame(
+
+                Model = "Weighted Normal-Normal plug-in",
+
+                Historical_discount_delta = discount,
+
+                Timepoint = tp
+              ),
+
+              summarise_contrast(delta_draws)
+            )
+          }
+        )
+      )
+    }
+  )
+)
+
+write.csv(
+  normal_normal_pregnancy_contrasts,
+  file.path(
+    out,
+    "Normal_Normal_Pregnancy_Contrasts_all_delta.csv"
+  ),
+  row.names = FALSE
+)
+
+# ============================================================
+# 29. PRIMARY NORMAL-NORMAL PREGNANCY CONTRASTS
+# ============================================================
+
+normal_normal_pregnancy_primary <-
+  normal_normal_pregnancy_contrasts %>%
+
+  filter(
+    Historical_discount_delta == primary_delta
+  )
+
+write.csv(
+  normal_normal_pregnancy_primary,
+  file.path(
+    out,
+    "PRIMARY_Normal_Normal_Pregnancy_Contrasts.csv"
+  ),
+  row.names = FALSE
+)
+
+# ============================================================
+# 30. PRIMARY CURRENT-COHORT PREGNANCY CONTRAST COMPARISON
+# ============================================================
+
+adaptive_pregnancy_current <-
+  adaptive_pregnancy_primary %>%
+
+  filter(
+    Cohort == "Current"
+  ) %>%
+
+  transmute(
+
+    Timepoint,
+
+    Model = "Adaptive commensurate (median tau = 0.50)",
+
+    Posterior_mean,
+
+    Posterior_SD,
+
+    CrI_2.5,
+
+    CrI_97.5,
+
+    P_Delta_greater_than_0,
+
+    P_Delta_less_than_0,
+
+    P_abs_Delta_below_margin,
+
+    Similarity_margin
+  )
+
+normal_normal_pregnancy_compare <-
+  normal_normal_pregnancy_primary %>%
+
+  transmute(
+
+    Timepoint,
+
+    Model = paste0(
+      "Normal-Normal plug-in (delta = ",
+      primary_delta,
+      ")"
+    ),
+
+    Posterior_mean,
+
+    Posterior_SD,
+
+    CrI_2.5,
+
+    CrI_97.5,
+
+    P_Delta_greater_than_0,
+
+    P_Delta_less_than_0,
+
+    P_abs_Delta_below_margin,
+
+    Similarity_margin
+  )
+
+pregnancy_model_comparison <- bind_rows(
+
+  adaptive_pregnancy_current,
+
+  normal_normal_pregnancy_compare
+)
+
+write.csv(
+  pregnancy_model_comparison,
+  file.path(
+    out,
+    "PRIMARY_Pregnancy_Contrast_Model_Comparison.csv"
+  ),
+  row.names = FALSE
+)
+
+# ============================================================
+# 31. PREGNANCY MODEL COMPARISON PLOT
+# ============================================================
+
+p_pregnancy_comparison <- ggplot(
+  pregnancy_model_comparison,
+  aes(
+    x = Posterior_mean,
+    y = Model
+  )
+) +
+
+  geom_errorbar(
+
+    aes(
+      xmin = CrI_2.5,
+      xmax = CrI_97.5
+    ),
+
+    width = 0.18,
+
+    orientation = "y"
+  ) +
+
+  geom_point(size = 2.5) +
+
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed"
+  ) +
+
+  facet_wrap(
+    ~Timepoint,
+    ncol = 2
+  ) +
+
+  theme_bw() +
+
+  labs(
+
+    title = "Pregnancy contrast: Bayesian model comparison",
+
+    subtitle = paste(
+      "Current cohort;",
+      "pregnant minus non-pregnant"
+    ),
+
+    x = paste(
+      "Posterior contrast (95% credible interval;",
+      "log10VN50)"
+    ),
+
+    y = NULL
+  )
+
+ggsave(
+  file.path(
+    out,
+    "PRIMARY_Pregnancy_Model_Comparison.png"
+  ),
+  p_pregnancy_comparison,
+  width = 10,
+  height = 6,
+  dpi = 300
+)
+
+# ============================================================
+# 32. COMPLETE SAMPLER DIAGNOSTICS
+# ============================================================
+
+# CmdStan diagnostic_summary reports chain-level sampler
+# diagnostics, including divergences, treedepth saturation
+# and E-BFMI where available.
+
+sampler_diagnostics <- bind_rows(
+
+  lapply(names(fits), function(key) {
+
+    x <- fits[[key]]$diagnostic_summary()
+
+    x$Tau_prior_median <- as.numeric(key)
+
+    x
+  })
+)
+
+write.csv(
+  sampler_diagnostics,
+  file.path(
+    out,
+    "Complete_Sampler_Diagnostics.csv"
+  ),
+  row.names = FALSE
+)
+
+# ============================================================
+# 33. COMPLETE CONVERGENCE DIAGNOSTICS
+# ============================================================
+
+convergence_diagnostics <- bind_rows(
+
+  lapply(names(fits), function(key) {
+
+    x <- fits[[key]]$summary()
+
+    x$Tau_prior_median <- as.numeric(key)
+
+    x
+  })
+)
+
+write.csv(
+  convergence_diagnostics,
+  file.path(
+    out,
+    "Complete_Rhat_ESS_Diagnostics.csv"
+  ),
+  row.names = FALSE
+)
+
+# Compact parameter-level convergence table
+
+convergence_key <- convergence_diagnostics %>%
+
+  select(
+
+    variable,
+
+    mean,
+
+    sd,
+
+    rhat,
+
+    ess_bulk,
+
+    ess_tail,
+
+    Tau_prior_median
+  )
+
+write.csv(
+  convergence_key,
+  file.path(
+    out,
+    "Compact_Rhat_ESS_Table.csv"
+  ),
+  row.names = FALSE
+)
+
+# ============================================================
+# 34. FINAL CONSOLE SUMMARY
+# ============================================================
+
+cat("\nPregnancy contrast analysis completed.\n")
+
+cat(
+  "Adaptive model: tau prior medians = ",
+  paste(sensitivity_medians, collapse = ", "),
+  "\n",
+  sep = ""
+)
+
+cat(
+  "Normal-Normal model: delta values = ",
+  paste(normal_normal_deltas, collapse = ", "),
+  "\n",
+  sep = ""
+)
+
+cat(
+  "Primary adaptive model: tau median = ",
+  main_median_tau,
+  "\n",
+  sep = ""
+)
+
+cat(
+  "Primary Normal-Normal model: delta = ",
+  primary_delta,
+  "\n",
+  sep = ""
+)
+
+cat(
+  "Pregnancy contrast = pregnant minus non-pregnant.\n"
+)
+
+cat(
+  "Similarity margin used for descriptive posterior probability = +/-",
+  similarity_margin,
+  " log10VN50.\n"
+)
+
+cat(
+  "Review R-hat, ESS, divergences, E-BFMI and treedepth before interpretation.\n"
+)
+
+# ============================================================
+# 35. SAVE ALL ANALYSIS OBJECTS
+# ============================================================
+
+saveRDS(
+
+  list(
+
+    fits = fits,
+
+    fit_main = fit_main,
+
+    results = results,
+
+    normal_normal_summary = normal_normal_summary,
+
+    normal_normal_primary = normal_normal_primary,
+
+    model_comparison = model_comparison,
+
+    pregnancy_contrasts_adaptive =
+      adaptive_pregnancy_contrasts,
+
+    pregnancy_contrasts_normal_normal =
+      normal_normal_pregnancy_contrasts,
+
+    pregnancy_model_comparison =
+      pregnancy_model_comparison,
+
+    sampler_diagnostics =
+      sampler_diagnostics,
+
+    convergence_diagnostics =
+      convergence_diagnostics,
+
+    stan_data_main =
+      make_data(main_median_tau),
+
+    counts = counts,
+
+    settings = list(
+
+      chains = chains,
+
+      parallel_chains = parallel_chains,
+
+      iter_warmup = iter_warmup,
+
+      iter_sampling = iter_sampling,
+
+      adapt_delta = adapt_delta,
+
+      max_treedepth = max_treedepth,
+
+      random_seed = random_seed,
+
+      prior_mu_location = prior_mu_location,
+
+      prior_mu_scale = prior_mu_scale,
+
+      prior_logtau_scale = prior_logtau_scale,
+
+      prior_hyper_sd_scale = prior_hyper_sd_scale,
+
+      sensitivity_medians = sensitivity_medians,
+
+      normal_normal_deltas = normal_normal_deltas,
+
+      primary_delta = primary_delta,
+
+      similarity_margin = similarity_margin
+    )
+  ),
+
+  file.path(
+    out,
+    "FMDV_complete_analysis_objects.rds"
+  )
+)
+
+# Save R session information
+
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(
+    out,
+    "R_session_info.txt"
+  )
+)
+
+cat("\nANALYSIS FINISHED.\n")
+
+cat(
+  "Adaptive commensurate and Normal-Normal comparator results saved in:\n",
+  out,
+  "\n"
+)
+
+cat(
+  "\nReview divergences, R-hat, ESS and E-BFMI before interpreting results.\n"
+)
