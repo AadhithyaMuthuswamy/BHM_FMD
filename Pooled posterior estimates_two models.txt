@@ -1,0 +1,709 @@
+
+Loading library
+
+
+
+# ================================================================
+# FMDV BAYESIAN ANALYSIS: POOLED PREGNANT + NON-PREGNANT DATA
+# Primary: weighted Normal-Normal plug-in model
+# Comparison: adaptive commensurate Bayesian model
+#
+# Select files in this order:
+# 1. Historical pregnant
+# 2. Historical non-pregnant
+# 3. Current pregnant
+# 4. Current non-pregnant
+#
+# Pooling is performed WITHIN each cohort and timepoint:
+# Historical DPV0 = historical pregnant DPV0 + historical non-pregnant DPV0
+# Historical DPV28 = historical pregnant DPV28 + historical non-pregnant DPV28
+# Current DPV0 = current pregnant DPV0 + current non-pregnant DPV0
+# Current DPV28 = current pregnant DPV28 + current non-pregnant DPV28
+#
+# DPV0 and DPV28 remain separate marginal outcomes.
+# ================================================================
+
+# 1. Packages -----------------------------------------------------
+packages <- c("readxl", "dplyr", "tidyr", "ggplot2",
+              "cmdstanr", "posterior")
+
+missing <- packages[
+  !vapply(packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing)) {
+  stop("Install these packages first: ", paste(missing, collapse = ", "))
+}
+
+suppressPackageStartupMessages({
+  library(readxl)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(cmdstanr)
+  library(posterior)
+})
+
+# 2. CmdStan ------------------------------------------------------
+cmdstan_dir <- "C:/Stan/cmdstan-2.40.0"
+if (dir.exists(cmdstan_dir)) {
+  cmdstanr::set_cmdstan_path(cmdstan_dir)
+}
+cat("CmdStan version: ", as.character(cmdstanr::cmdstan_version()), "\n")
+cat("CmdStan path: ", cmdstanr::cmdstan_path(), "\n")
+
+# 3. Analysis settings --------------------------------------------
+chains <- 4
+parallel_chains <- 4
+iter_warmup <- 1500
+iter_sampling <- 2000
+
+# More stringent than the earlier run; this may reduce divergences,
+# but diagnostics must still be inspected after fitting.
+adapt_delta <- 0.99
+max_treedepth <- 13
+random_seed <- 20261103
+
+# Adaptive commensurate model priors
+prior_mu_location <- 1.5
+prior_mu_scale <- 2.0
+prior_logtau_scale <- 1.0
+prior_hyper_sd_scale <- 0.7
+
+main_median_tau <- 0.50
+sensitivity_medians <- c(0.25, 0.50, 1.00)
+
+# Normal-Normal historical discount sensitivity
+normal_normal_deltas <- c(0, 0.25, 0.50, 0.75, 1.00)
+primary_delta <- 0.25
+
+# 4. Select the four source files ---------------------------------
+cat("\nSelect HISTORICAL PREGNANT file\n")
+f_hp <- file.choose()
+
+cat("\nSelect HISTORICAL NON-PREGNANT file\n")
+f_hn <- file.choose()
+
+cat("\nSelect CURRENT PREGNANT file\n")
+f_cp <- file.choose()
+
+cat("\nSelect CURRENT NON-PREGNANT file\n")
+f_cn <- file.choose()
+
+out <- file.path(dirname(f_cp), "FMDV_POOLED_Bayesian_Results")
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+if (!dir.exists(out)) stop("Could not create output directory: ", out)
+
+# 5. Read each workbook -------------------------------------------
+# Retains the same workbook layout convention as the previous script:
+# skip two metadata rows; first remaining text-heading row becomes NA.
+
+read_pair <- function(path, label) {
+  z <- readxl::read_excel(path, skip = 2, col_names = FALSE)
+
+  if (ncol(z) < 2) {
+    stop(label, " must contain at least two columns (DPV0 and DPV28).")
+  }
+
+  z <- as.data.frame(z[, 1:2])
+  names(z) <- c("DPV0", "DPV28")
+
+  z$DPV0 <- suppressWarnings(as.numeric(as.character(z$DPV0)))
+  z$DPV28 <- suppressWarnings(as.numeric(as.character(z$DPV28)))
+
+  z$Animal_row <- seq_len(nrow(z))
+  z <- z[rowSums(!is.na(z[, c("DPV0", "DPV28")])) > 0, , drop = FALSE]
+
+  if (sum(is.finite(z$DPV0)) < 2 ||
+      sum(is.finite(z$DPV28)) < 2) {
+    stop(label, " must have at least two finite observations at each timepoint.")
+  }
+
+  rownames(z) <- NULL
+  z
+}
+
+hist_preg <- read_pair(f_hp, "Historical pregnant")
+hist_nonpreg <- read_pair(f_hn, "Historical non-pregnant")
+current_preg <- read_pair(f_cp, "Current pregnant")
+current_nonpreg <- read_pair(f_cn, "Current non-pregnant")
+
+extract_finite <- function(x) {
+  x[is.finite(x)]
+}
+
+# 6. Pool pregnancy groups within cohort and timepoint -------------
+# These are pooled individual observations, not averages of group means.
+
+yH_DPV0 <- c(extract_finite(hist_preg$DPV0),
+             extract_finite(hist_nonpreg$DPV0))
+
+yH_DPV28 <- c(extract_finite(hist_preg$DPV28),
+              extract_finite(hist_nonpreg$DPV28))
+
+yC_DPV0 <- c(extract_finite(current_preg$DPV0),
+             extract_finite(current_nonpreg$DPV0))
+
+yC_DPV28 <- c(extract_finite(current_preg$DPV28),
+              extract_finite(current_nonpreg$DPV28))
+
+group_names <- c("Pooled_DPV0", "Pooled_DPV28")
+
+yH <- c(yH_DPV0, yH_DPV28)
+gH <- c(rep(1L, length(yH_DPV0)),
+        rep(2L, length(yH_DPV28)))
+
+yC <- c(yC_DPV0, yC_DPV28)
+gC <- c(rep(1L, length(yC_DPV0)),
+        rep(2L, length(yC_DPV28)))
+
+K <- 2L
+nH_group <- as.integer(table(factor(gH, levels = 1:K)))
+nC_group <- as.integer(table(factor(gC, levels = 1:K)))
+
+if (any(nH_group < 2) || any(nC_group < 2)) {
+  stop("Each pooled cohort/timepoint needs at least two observations.")
+}
+
+# 7. Document pooled sample composition ---------------------------
+composition <- data.frame(
+  Cohort = c("Historical", "Historical", "Current", "Current"),
+  Timepoint = c("DPV0", "DPV28", "DPV0", "DPV28"),
+  Pregnant_n = c(sum(is.finite(hist_preg$DPV0)),
+                 sum(is.finite(hist_preg$DPV28)),
+                 sum(is.finite(current_preg$DPV0)),
+                 sum(is.finite(current_preg$DPV28))),
+  Nonpregnant_n = c(sum(is.finite(hist_nonpreg$DPV0)),
+                    sum(is.finite(hist_nonpreg$DPV28)),
+                    sum(is.finite(current_nonpreg$DPV0)),
+                    sum(is.finite(current_nonpreg$DPV28)))
+) %>%
+  mutate(Pooled_n = Pregnant_n + Nonpregnant_n)
+
+print(composition)
+write.csv(composition, file.path(out, "Pooled_group_counts.csv"),
+          row.names = FALSE)
+
+# Descriptive audit of pooled observations
+audit <- bind_rows(
+  data.frame(Cohort = "Historical", Pregnancy_group = "Pregnant",
+             Timepoint = "DPV0", Value = extract_finite(hist_preg$DPV0)),
+  data.frame(Cohort = "Historical", Pregnancy_group = "Non-pregnant",
+             Timepoint = "DPV0", Value = extract_finite(hist_nonpreg$DPV0)),
+  data.frame(Cohort = "Historical", Pregnancy_group = "Pregnant",
+             Timepoint = "DPV28", Value = extract_finite(hist_preg$DPV28)),
+  data.frame(Cohort = "Historical", Pregnancy_group = "Non-pregnant",
+             Timepoint = "DPV28", Value = extract_finite(hist_nonpreg$DPV28)),
+  data.frame(Cohort = "Current", Pregnancy_group = "Pregnant",
+             Timepoint = "DPV0", Value = extract_finite(current_preg$DPV0)),
+  data.frame(Cohort = "Current", Pregnancy_group = "Non-pregnant",
+             Timepoint = "DPV0", Value = extract_finite(current_nonpreg$DPV0)),
+  data.frame(Cohort = "Current", Pregnancy_group = "Pregnant",
+             Timepoint = "DPV28", Value = extract_finite(current_preg$DPV28)),
+  data.frame(Cohort = "Current", Pregnancy_group = "Non-pregnant",
+             Timepoint = "DPV28", Value = extract_finite(current_nonpreg$DPV28))
+)
+
+write.csv(audit, file.path(out, "Pooled_data_input_audit.csv"),
+          row.names = FALSE)
+
+# Descriptive pooled summaries
+descriptive <- bind_rows(
+  data.frame(Cohort = "Historical", Timepoint = "DPV0", Value = yH_DPV0),
+  data.frame(Cohort = "Historical", Timepoint = "DPV28", Value = yH_DPV28),
+  data.frame(Cohort = "Current", Timepoint = "DPV0", Value = yC_DPV0),
+  data.frame(Cohort = "Current", Timepoint = "DPV28", Value = yC_DPV28)
+) %>%
+  group_by(Cohort, Timepoint) %>%
+  summarise(
+    n = n(),
+    Mean = mean(Value),
+    SD = sd(Value),
+    SE = SD / sqrt(n),
+    .groups = "drop"
+  )
+
+print(descriptive)
+write.csv(descriptive, file.path(out, "Pooled_descriptive_statistics.csv"),
+          row.names = FALSE)
+
+# 8. Adaptive commensurate model -------------------------------
+make_data <- function(median_tau) {
+  list(
+    K = K,
+    NH = length(yH),
+    NC = length(yC),
+    yH = as.vector(yH),
+    yC = as.vector(yC),
+    gH = as.integer(gH),
+    gC = as.integer(gC),
+    nC_group = as.integer(nC_group),
+    mu_prior_location = prior_mu_location,
+    mu_prior_scale = prior_mu_scale,
+    logtau_prior_location = log(median_tau),
+    logtau_prior_scale = prior_logtau_scale,
+    hyper_sd_scale = prior_hyper_sd_scale
+  )
+}
+
+stan_code <- '
+data {
+  int<lower=1> K;
+  int<lower=1> NH;
+  int<lower=1> NC;
+  vector[NH] yH;
+  vector[NC] yC;
+  array[NH] int<lower=1,upper=K> gH;
+  array[NC] int<lower=1,upper=K> gC;
+  array[K] int<lower=1> nC_group;
+  real mu_prior_location;
+  real<lower=0> mu_prior_scale;
+  real logtau_prior_location;
+  real<lower=0> logtau_prior_scale;
+  real<lower=0> hyper_sd_scale;
+}
+parameters {
+  vector[K] muH;
+  vector[K] muC;
+  vector<lower=1e-6>[K] sigmaH;
+  vector<lower=1e-6>[K] sigmaC;
+  vector[K] z_tau;
+  real mu_log_tau;
+  real<lower=1e-6> sigma_log_tau;
+}
+transformed parameters {
+  vector[K] log_tau;
+  vector<lower=0>[K] tau;
+  log_tau = mu_log_tau + sigma_log_tau * z_tau;
+  tau = exp(log_tau);
+}
+model {
+  muH ~ normal(mu_prior_location, mu_prior_scale);
+  sigmaH ~ student_t(3, 0, 1);
+  sigmaC ~ student_t(3, 0, 1);
+  mu_log_tau ~ normal(logtau_prior_location, logtau_prior_scale);
+  sigma_log_tau ~ normal(0, hyper_sd_scale);
+  z_tau ~ std_normal();
+
+  muC ~ normal(muH, tau);
+
+  for (n in 1:NH)
+    yH[n] ~ normal(muH[gH[n]], sigmaH[gH[n]]);
+
+  for (n in 1:NC)
+    yC[n] ~ normal(muC[gC[n]], sigmaC[gC[n]]);
+}
+generated quantities {
+  vector[K] effective_borrowing_weight;
+  for (k in 1:K) {
+    real current_mean_variance;
+    current_mean_variance = square(sigmaC[k]) / nC_group[k];
+    effective_borrowing_weight[k] =
+      current_mean_variance /
+      (current_mean_variance + square(tau[k]));
+  }
+}
+'
+
+stan_file <- file.path(out, "Pooled_FMDV_commensurate_model.stan")
+writeLines(stan_code, stan_file)
+
+cat("\nCompiling pooled adaptive commensurate model...\n")
+mod <- cmdstanr::cmdstan_model(stan_file, force_recompile = TRUE)
+
+fits <- list()
+
+for (i in seq_along(sensitivity_medians)) {
+  m <- sensitivity_medians[i]
+  key <- as.character(m)
+
+  model_output_dir <- file.path(out, paste0("cmdstan_tau_", key))
+  dir.create(model_output_dir, recursive = TRUE, showWarnings = FALSE)
+
+  cat("\nFitting pooled adaptive model; prior median tau =", m, "\n")
+
+  fits[[key]] <- mod$sample(
+    data = make_data(m),
+    seed = random_seed + i * 1000,
+    chains = chains,
+    parallel_chains = parallel_chains,
+    iter_warmup = iter_warmup,
+    iter_sampling = iter_sampling,
+    adapt_delta = adapt_delta,
+    max_treedepth = max_treedepth,
+    refresh = 200,
+    output_dir = model_output_dir
+  )
+
+  saveRDS(fits[[key]], file.path(out, paste0("fit_tau_", key, ".rds")))
+}
+
+fit_main <- fits[[as.character(main_median_tau)]]
+saveRDS(fit_main, file.path(out, "fit_main_primary_tau_0.50.rds"))
+
+# 9. Summarise adaptive posterior draws ---------------------------
+summ_vec <- function(x) {
+  q <- quantile(x, c(0.025, 0.05, 0.50, 0.95, 0.975), names = FALSE)
+  data.frame(
+    Mean = mean(x),
+    SD = sd(x),
+    Q2.5 = q[1],
+    Q5 = q[2],
+    Median = q[3],
+    Q95 = q[4],
+    Q97.5 = q[5]
+  )
+}
+
+get_mat <- function(draws_df, prefix) {
+  m <- sapply(seq_len(K), function(k) {
+    draws_df[[paste0(prefix, "[", k, "]")]]
+  })
+  colnames(m) <- group_names
+  m
+}
+
+results <- list()
+
+for (key in names(fits)) {
+  d <- posterior::as_draws_df(fits[[key]]$draws())
+
+  mh <- get_mat(d, "muH")
+  mc <- get_mat(d, "muC")
+  tau <- get_mat(d, "tau")
+  weights <- get_mat(d, "effective_borrowing_weight")
+  dif <- mc - mh
+
+  make_table <- function(mat, parameter) {
+    bind_rows(lapply(seq_len(K), function(k) {
+      cbind(
+        data.frame(
+          Prior_median_tau = as.numeric(key),
+          Parameter = parameter,
+          Group = group_names[k]
+        ),
+        summ_vec(mat[, k])
+      )
+    }))
+  }
+
+  results[[key]] <- list(
+    draws = d,
+    muH = mh,
+    muC = mc,
+    tau = tau,
+    weights = weights,
+    differences = dif
+  )
+
+  results[[key]]$summary <- bind_rows(
+    make_table(mh, "Historical_mean_muH"),
+    make_table(mc, "Current_mean_muC"),
+    make_table(dif, "Current_minus_historical"),
+    make_table(tau, "Commensurability_tau"),
+    make_table(weights, "Effective_borrowing_weight")
+  )
+}
+
+all_adaptive_summaries <- bind_rows(lapply(results, `[[`, "summary"))
+write.csv(all_adaptive_summaries,
+          file.path(out, "Pooled_adaptive_posterior_summaries_all_models.csv"),
+          row.names = FALSE)
+
+primary_adaptive_summary <- results[["0.5"]]$summary
+write.csv(primary_adaptive_summary,
+          file.path(out, "Pooled_PRIMARY_tau_0.50_posterior_summary.csv"),
+          row.names = FALSE)
+
+# Posterior probabilities for current-historical contrasts
+contrast_prob <- bind_rows(lapply(names(results), function(key) {
+  x <- results[[key]]$differences
+
+  bind_rows(lapply(seq_len(K), function(k) {
+    data.frame(
+      Prior_median_tau = as.numeric(key),
+      Group = group_names[k],
+      Probability_current_lower = mean(x[, k] < 0),
+      Probability_current_higher = mean(x[, k] > 0),
+      Probability_abs_difference_below_0.1 = mean(abs(x[, k]) < 0.1)
+    )
+  }))
+}))
+
+write.csv(contrast_prob,
+          file.path(out, "Pooled_adaptive_contrast_probabilities.csv"),
+          row.names = FALSE)
+
+# 10. Adaptive model diagnostics ---------------------------------
+conv <- bind_rows(lapply(names(fits), function(key) {
+  x <- fits[[key]]$summary()
+  x$Prior_median_tau <- as.numeric(key)
+  x
+}))
+
+sampler <- bind_rows(lapply(names(fits), function(key) {
+  x <- fits[[key]]$diagnostic_summary()
+  x$Prior_median_tau <- as.numeric(key)
+  x
+}))
+
+write.csv(conv, file.path(out, "Pooled_Convergence_Rhat_ESS.csv"),
+          row.names = FALSE)
+write.csv(sampler, file.path(out, "Pooled_Sampler_diagnostics.csv"),
+          row.names = FALSE)
+
+# Adaptive posterior contrast plot
+dif_df <- as.data.frame(results[["0.5"]]$differences)
+names(dif_df) <- group_names
+
+dif_long <- pivot_longer(
+  dif_df, everything(),
+  names_to = "Timepoint",
+  values_to = "Current_minus_historical"
+)
+
+p_contrast <- ggplot(dif_long, aes(Current_minus_historical)) +
+  geom_density(fill = "grey80", alpha = 0.7) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  facet_wrap(~Timepoint, scales = "free", ncol = 2) +
+  theme_bw() +
+  labs(
+    title = "Pooled adaptive model: current minus historical contrasts",
+    subtitle = "Prior median tau = 0.50",
+    x = "Current minus historical mean (log10VN50)",
+    y = "Posterior density"
+  )
+
+ggsave(file.path(out, "Pooled_PRIMARY_adaptive_contrasts.png"),
+       p_contrast, width = 9, height = 5, dpi = 300)
+
+# Adaptive effective borrowing weight plot
+w_df <- as.data.frame(results[["0.5"]]$weights)
+names(w_df) <- group_names
+
+w_long <- pivot_longer(
+  w_df, everything(),
+  names_to = "Timepoint",
+  values_to = "Effective_borrowing_weight"
+)
+
+p_weights <- ggplot(w_long, aes(Effective_borrowing_weight)) +
+  geom_density(fill = "grey80", alpha = 0.7) +
+  facet_wrap(~Timepoint, ncol = 2) +
+  coord_cartesian(xlim = c(0, 1)) +
+  theme_bw() +
+  labs(
+    title = "Pooled adaptive model: effective borrowing weights",
+    x = "Effective borrowing weight",
+    y = "Posterior density"
+  )
+
+ggsave(file.path(out, "Pooled_PRIMARY_effective_borrowing_weights.png"),
+       p_weights, width = 9, height = 5, dpi = 300)
+
+# 11. Weighted Normal-Normal plug-in model ------------------------
+# Prior: historical mean with variance SE_H^2 / delta
+# Likelihood: current mean with variance SE_C^2
+# Posterior variance = 1 / (delta / SE_H^2 + 1 / SE_C^2)
+# delta = 0 gives no historical borrowing.
+# This plug-in method treats observed sample variances as fixed.
+
+fit_normal_normal <- function(historical, current, delta, timepoint) {
+  historical <- historical[is.finite(historical)]
+  current <- current[is.finite(current)]
+
+  nH <- length(historical)
+  nC <- length(current)
+
+  if (nH < 2 || nC < 2) {
+    stop("Normal-Normal model requires >=2 observations in ", timepoint)
+  }
+
+  meanH <- mean(historical)
+  meanC <- mean(current)
+  sdH <- sd(historical)
+  sdC <- sd(current)
+  seH <- sdH / sqrt(nH)
+  seC <- sdC / sqrt(nC)
+
+  if (!is.finite(seH) || !is.finite(seC) || seH <= 0 || seC <= 0) {
+    stop("Zero or non-finite SE encountered for ", timepoint)
+  }
+
+  if (delta == 0) {
+    prior_var <- Inf
+    post_var <- seC^2
+    post_mean <- meanC
+  } else {
+    prior_var <- seH^2 / delta
+    post_var <- 1 / (1 / prior_var + 1 / seC^2)
+    post_mean <- post_var * (meanH / prior_var + meanC / seC^2)
+  }
+
+  post_sd <- sqrt(post_var)
+
+  data.frame(
+    Model = "Weighted Normal-Normal plug-in",
+    Delta = delta,
+    Timepoint = timepoint,
+    nH = nH,
+    nC = nC,
+    Historical_mean = meanH,
+    Historical_SD = sdH,
+    Historical_SE = seH,
+    Current_mean = meanC,
+    Current_SD = sdC,
+    Current_SE = seC,
+    Historical_prior_variance = prior_var,
+    Current_likelihood_variance = seC^2,
+    Posterior_mean = post_mean,
+    Posterior_variance = post_var,
+    Posterior_SD = post_sd,
+    CI_2.5 = post_mean - qnorm(0.975) * post_sd,
+    CI_97.5 = post_mean + qnorm(0.975) * post_sd
+  )
+}
+
+normal_normal_summary <- bind_rows(lapply(normal_normal_deltas, function(delta) {
+  bind_rows(
+    fit_normal_normal(yH_DPV0, yC_DPV0, delta, "Pooled_DPV0"),
+    fit_normal_normal(yH_DPV28, yC_DPV28, delta, "Pooled_DPV28")
+  )
+}))
+
+write.csv(normal_normal_summary,
+          file.path(out, "Pooled_Normal_Normal_discount_sensitivity.csv"),
+          row.names = FALSE)
+
+normal_normal_primary <- normal_normal_summary %>%
+  filter(Delta == primary_delta)
+
+write.csv(normal_normal_primary,
+          file.path(out, "Pooled_PRIMARY_Normal_Normal_delta_0.25.csv"),
+          row.names = FALSE)
+
+# 12. Compare current-cohort estimates ----------------------------
+adaptive_current_summary <- bind_rows(lapply(seq_len(K), function(k) {
+  x <- results[["0.5"]]$muC[, k]
+  q <- quantile(x, c(0.025, 0.975), names = FALSE)
+
+  data.frame(
+    Timepoint = group_names[k],
+    Model = "Adaptive commensurate (median tau = 0.50)",
+    Posterior_mean = mean(x),
+    Posterior_SD = sd(x),
+    CI_2.5 = q[1],
+    CI_97.5 = q[2]
+  )
+}))
+
+normal_normal_compare <- normal_normal_primary %>%
+  transmute(
+    Timepoint,
+    Model = "Normal-Normal plug-in (delta = 0.25)",
+    Posterior_mean,
+    Posterior_SD,
+    CI_2.5,
+    CI_97.5
+  )
+
+model_comparison <- bind_rows(
+  adaptive_current_summary,
+  normal_normal_compare
+) %>%
+  mutate(CI_width = CI_97.5 - CI_2.5)
+
+write.csv(model_comparison,
+          file.path(out, "Pooled_PRIMARY_model_comparison.csv"),
+          row.names = FALSE)
+
+p_compare <- ggplot(
+  model_comparison,
+  aes(x = Posterior_mean, y = Model)
+) +
+  geom_errorbar(
+    aes(xmin = CI_2.5, xmax = CI_97.5),
+    width = 0.18,
+    orientation = "y"
+  ) +
+  geom_point(size = 2.5) +
+  facet_wrap(~Timepoint, ncol = 2) +
+  theme_bw() +
+  labs(
+    title = "Pooled current-cohort Bayesian estimates",
+    subtitle = "Adaptive commensurate versus weighted Normal-Normal",
+    x = "Posterior mean log10VN50 (95% credible interval)",
+    y = NULL
+  )
+
+ggsave(file.path(out, "Pooled_PRIMARY_model_comparison.png"),
+       p_compare, width = 10, height = 5.5, dpi = 300)
+
+# Normal-Normal discount sensitivity plot
+p_nn <- ggplot(
+  normal_normal_summary,
+  aes(x = factor(Delta), y = Posterior_mean, group = Timepoint)
+) +
+  geom_point() +
+  geom_line() +
+  geom_errorbar(
+    aes(ymin = CI_2.5, ymax = CI_97.5),
+    width = 0.12
+  ) +
+  facet_wrap(~Timepoint, ncol = 2) +
+  theme_bw() +
+  labs(
+    title = "Pooled Normal-Normal sensitivity to historical discount",
+    x = "Historical discount factor (delta)",
+    y = "Posterior mean log10VN50 (95% interval)"
+  )
+
+ggsave(file.path(out, "Pooled_Normal_Normal_discount_sensitivity.png"),
+       p_nn, width = 10, height = 5.5, dpi = 300)
+
+# 13. Save analysis objects and session information ----------------
+saveRDS(
+  list(
+    fits = fits,
+    fit_main = fit_main,
+    adaptive_results = results,
+    normal_normal_summary = normal_normal_summary,
+    normal_normal_primary = normal_normal_primary,
+    model_comparison = model_comparison,
+    composition = composition,
+    descriptive = descriptive,
+    settings = list(
+      chains = chains,
+      parallel_chains = parallel_chains,
+      iter_warmup = iter_warmup,
+      iter_sampling = iter_sampling,
+      adapt_delta = adapt_delta,
+      max_treedepth = max_treedepth,
+      random_seed = random_seed,
+      prior_mu_location = prior_mu_location,
+      prior_mu_scale = prior_mu_scale,
+      prior_logtau_scale = prior_logtau_scale,
+      prior_hyper_sd_scale = prior_hyper_sd_scale,
+      sensitivity_medians = sensitivity_medians,
+      normal_normal_deltas = normal_normal_deltas,
+      primary_delta = primary_delta
+    )
+  ),
+  file.path(out, "Pooled_FMDV_complete_analysis_objects.rds")
+)
+
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(out, "R_session_info.txt")
+)
+
+cat("\n============================================================\n")
+cat("POOLED ANALYSIS FINISHED.\n")
+cat("Results saved in:\n", out, "\n")
+cat("Primary model: Normal-Normal plug-in, delta = 0.25.\n")
+cat("Comparison: adaptive commensurate model, median tau = 0.50.\n")
+cat("Inspect divergences, R-hat, ESS and E-BFMI before interpretation.\n")
+cat("Remember: DPV0 and DPV28 are analysed as separate marginal outcomes;\n")
+cat("============================================================\n")
+
+
+
